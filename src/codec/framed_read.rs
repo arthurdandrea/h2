@@ -10,26 +10,28 @@ use futures_core::Stream;
 
 use bytes::{Buf, BytesMut};
 
-use std::io;
+use std::{fmt, io};
 
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncRead;
-use tokio_util::codec::FramedRead as InnerFramedRead;
-use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
+use tokio_util::io::poll_read_buf;
 
 // 16 MB "sane default" taken from golang http2
 const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 
 const MAX_FIELDS_HINT: usize = 64;
 
+/// Initial capacity of the read buffer.
+const INITIAL_READ_CAPACITY: usize = 8 * 1024;
+
 /// The number of fields an empty `HeaderMap` makes room for on its first insert.
 const DEFAULT_FIELDS_CAPACITY: usize = 6;
 
-#[derive(Debug)]
 pub struct FramedRead<T> {
-    inner: InnerFramedRead<T, LengthDelimitedCodec>,
-
+    inner: T,
+    splitter: FrameSplitter,
     decoder: FrameDecoder,
 }
 
@@ -67,24 +69,39 @@ enum Continuable {
     PushPromise(frame::PushPromise),
 }
 
+struct FrameSplitter {
+    /// Bytes read from `inner` that have not been split into frames yet
+    buf: BytesMut,
+
+    /// Total length (head and payload) of the frame at the front of `buf`,
+    /// set once its length field has been checked against the max frame size
+    frame_len: Option<NonZeroUsize>,
+
+    max_frame_size: usize,
+}
+
 impl<T> FramedRead<T> {
-    pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
-        let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
-        FramedRead { inner, decoder }
+    pub fn new(inner: T, max_frame_size: usize) -> FramedRead<T> {
+        Self {
+            inner,
+            splitter: FrameSplitter::new(max_frame_size),
+            decoder: FrameDecoder::new(max_frame_size),
+        }
     }
 
     pub fn get_ref(&self) -> &T {
-        self.inner.get_ref()
+        &self.inner
     }
 
     pub fn get_mut(&mut self) -> &mut T {
-        self.inner.get_mut()
+        &mut self.inner
     }
 
     /// Returns the current max frame size setting
+    #[cfg(feature = "unstable")]
     #[inline]
     pub fn max_frame_size(&self) -> usize {
-        self.inner.decoder().max_frame_length()
+        self.splitter.max_frame_size
     }
 
     /// Updates the max frame size setting.
@@ -93,7 +110,7 @@ impl<T> FramedRead<T> {
     #[inline]
     pub fn set_max_frame_size(&mut self, val: usize) {
         assert!(DEFAULT_MAX_FRAME_SIZE as usize <= val && val <= MAX_MAX_FRAME_SIZE as usize);
-        self.inner.decoder_mut().set_max_frame_length(val);
+        self.splitter.max_frame_size = val;
         // Update max CONTINUATION frames too, since its based on this
         self.decoder.set_max_frame_size(val);
     }
@@ -102,13 +119,25 @@ impl<T> FramedRead<T> {
     #[inline]
     pub fn set_max_header_list_size(&mut self, val: usize) {
         self.decoder
-            .set_max_header_list_size(val, self.max_frame_size());
+            .set_max_header_list_size(val, self.splitter.max_frame_size);
     }
 
     /// Update the header table size setting.
     #[inline]
     pub fn set_header_table_size(&mut self, val: usize) {
         self.decoder.set_header_table_size(val);
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for FramedRead<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("FramedRead");
+        s.field("inner", &self.inner);
+        s.field("buf", &self.splitter.buf);
+        s.field("frame_len", &self.splitter.frame_len);
+        s.field("max_frame_size", &self.splitter.max_frame_size);
+        s.field("decoder", &self.decoder);
+        s.finish()
     }
 }
 
@@ -453,35 +482,29 @@ where
 {
     type Item = Result<Frame, Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let span = tracing::trace_span!("FramedRead::poll_next");
         let _e = span.enter();
+        let this = self.get_mut();
+
         loop {
             tracing::trace!("poll");
-            let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
-                None => return Poll::Ready(None),
+            let bytes = match ready!(this.splitter.poll_frame(Pin::new(&mut this.inner), cx)) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Poll::Ready(None);
+                }
+                Err(e) => {
+                    return Poll::Ready(Some(Err(e)));
+                }
             };
 
-            tracing::trace!(read.bytes = bytes.len());
-            if let Some(frame) = self.decoder.decode(bytes)? {
+            if let Some(frame) = this.decoder.decode(bytes)? {
                 tracing::debug!(?frame, "received");
                 return Poll::Ready(Some(Ok(frame)));
             }
         }
     }
-}
-
-fn map_err(err: io::Error) -> Error {
-    if let io::ErrorKind::InvalidData = err.kind() {
-        if let Some(custom) = err.get_ref() {
-            if custom.is::<LengthDelimitedCodecError>() {
-                return Error::library_go_away(Reason::FRAME_SIZE_ERROR);
-            }
-        }
-    }
-    err.into()
 }
 
 // ===== impl Continuable =====
@@ -531,6 +554,91 @@ impl<T> From<Continuable> for Frame<T> {
                 push.into()
             }
         }
+    }
+}
+
+// ===== impl FrameSplitter =====
+
+impl FrameSplitter {
+    fn new(max_frame_size: usize) -> Self {
+        assert!(
+            DEFAULT_MAX_FRAME_SIZE as usize <= max_frame_size
+                && max_frame_size <= MAX_MAX_FRAME_SIZE as usize
+        );
+
+        Self {
+            buf: BytesMut::with_capacity(INITIAL_READ_CAPACITY),
+            frame_len: None,
+            max_frame_size,
+        }
+    }
+
+    fn poll_frame<T>(
+        &mut self,
+        mut io: Pin<&mut T>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<BytesMut>, Error>>
+    where
+        T: AsyncRead,
+    {
+        loop {
+            if let Some(bytes) = self.split_frame()? {
+                return Poll::Ready(Ok(Some(bytes)));
+            }
+
+            // At this point buf must have capacity as split_frame reserves it
+            debug_assert_ne!(self.buf.capacity() - self.buf.len(), 0);
+
+            let n = ready!(poll_read_buf(io.as_mut(), cx, &mut self.buf))?;
+            if n == 0 {
+                return Poll::Ready(if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(Error::Io(
+                        io::ErrorKind::UnexpectedEof,
+                        Some("bytes remaining on stream".into()),
+                    ))
+                });
+            }
+            tracing::trace!(read.bytes = n);
+        }
+    }
+
+    /// Splits the frame at the front of the buffer off, if it is complete.
+    fn split_frame(&mut self) -> Result<Option<BytesMut>, Error> {
+        let frame_len = match self.frame_len {
+            Some(frame_len) => frame_len.get(),
+            None => {
+                if self.buf.len() < 3 {
+                    return Ok(None);
+                }
+
+                let payload_len =
+                    u32::from_be_bytes([0, self.buf[0], self.buf[1], self.buf[2]]) as usize;
+                if payload_len > self.max_frame_size {
+                    proto_err!(conn: "frame size {} over max {}", payload_len, self.max_frame_size);
+                    return Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR));
+                }
+
+                let frame_len = payload_len + frame::HEADER_LEN;
+                self.buf.reserve(frame_len.saturating_sub(self.buf.len()));
+                self.frame_len = Some(NonZeroUsize::new(frame_len).unwrap());
+                frame_len
+            }
+        };
+
+        if self.buf.len() < frame_len {
+            return Ok(None);
+        }
+
+        self.frame_len = None;
+        let bytes = self.buf.split_to(frame_len);
+
+        // Make sure there is room to read the next frame head
+        self.buf
+            .reserve(frame::HEADER_LEN.saturating_sub(self.buf.len()));
+
+        Ok(Some(bytes))
     }
 }
 
