@@ -127,6 +127,22 @@ impl<T> FramedRead<T> {
     pub fn set_header_table_size(&mut self, val: usize) {
         self.decoder.set_header_table_size(val);
     }
+
+    pub fn peek_header_block(&self) -> Option<frame::StreamId> {
+        if let Some(partial) = self.decoder.partial.as_ref() {
+            Some(partial.frame.stream_id())
+        } else if self.splitter.buf.len() >= frame::HEADER_LEN
+            && matches!(
+                Kind::new(self.splitter.buf[3]),
+                Kind::Headers | Kind::PushPromise
+            )
+        {
+            let (stream_id, _) = frame::StreamId::parse(&self.splitter.buf[5..]);
+            Some(stream_id)
+        } else {
+            None
+        }
+    }
 }
 
 impl<T: fmt::Debug> fmt::Debug for FramedRead<T> {
