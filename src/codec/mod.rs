@@ -87,6 +87,10 @@ impl<T, B> Codec<T, B> {
         self.inner.set_header_table_size(val)
     }
 
+    pub fn peek_recv_header_block(&self) -> Option<frame::StreamId> {
+        self.inner.peek_header_block()
+    }
+
     /// Set the max header list size that can be received.
     pub fn set_max_recv_header_list_size(&mut self, val: usize) {
         self.inner.set_max_header_list_size(val);

@@ -317,6 +317,10 @@ where
         self.inner.streams.has_streams_or_other_references()
     }
 
+    pub fn peek_recv_header_block(&self) -> Option<frame::StreamId> {
+        self.codec.peek_recv_header_block()
+    }
+
     pub(crate) fn take_user_pings(&mut self) -> Option<UserPings> {
         self.inner.ping_pong.take_user_pings()
     }

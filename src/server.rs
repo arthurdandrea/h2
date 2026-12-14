@@ -592,6 +592,18 @@ where
         self.connection.max_recv_streams()
     }
 
+    /// Peek current header block being received from the client.
+    ///
+    /// Returns the stream id present on the block
+    pub fn peek_recv_header_block(&self) -> Option<crate::share::StreamId> {
+        let stream_id = self.connection.peek_recv_header_block()?;
+        if stream_id.is_client_initiated() {
+            Some(crate::share::StreamId::from_internal(stream_id))
+        } else {
+            None
+        }
+    }
+
     // Could disappear at anytime.
     #[doc(hidden)]
     #[cfg(feature = "unstable")]

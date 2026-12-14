@@ -2037,3 +2037,136 @@ async fn remote_reset_does_not_panic_connection_driver() {
         .expect("server task timed out")
         .expect("server task panicked");
 }
+
+#[tokio::test]
+async fn peek_header_block() {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    h2_support::trace_init!();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (io, mut client) = mock::new();
+
+    let client_barrier = barrier.clone();
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+
+        // Client sends a request on stream 1, split between a HEADERS frame
+        // and a CONTINUATION
+        client
+            .send_bytes(&[
+                0, 0, 16,  // len
+                0x1, // type (headers)
+                0x1, // flags (eos)
+                0, 0, 0, 0x1, // stream id
+                130, 135, 65, 136, 47, 145, 211, 93, 5, 92, 135, 167, 132, 64, 136, 65,
+            ])
+            .await;
+
+        // Wait before sending CONTINUATION frame
+        client_barrier.wait().await;
+        client
+            .send_bytes(&[
+                0, 0, 0xf, // len
+                0x9, // type (continuation)
+                0x4, // flags (eoh)
+                0, 0, 0, 0x1, // stream id
+                233, 42, 211, 148, 114, 22, 207, 135, 65, 233, 42, 221, 199, 69, 165,
+            ])
+            .await;
+
+        // Client sends a request on stream 3 on a single frame, written
+        // in 2 parts
+        client
+            .send_bytes(&[
+                0, 0, 16,  // len
+                0x1, // type (headers)
+                5,   // flags (eos,eoh)
+                0, 0, 0, 0x3, // stream id
+            ])
+            .await;
+        // Wait before sending the rest of the frame
+        client_barrier.wait().await;
+        client
+            .send_bytes(&[
+                130, 135, 191, 132, 126, 138, 29, 71, 76, 229, 177, 110, 227, 162, 210, 255,
+            ])
+            .await;
+
+        client
+            .recv_frame(frames::headers(1).response(200).eos())
+            .await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
+    };
+
+    let srv = async move {
+        let mut srv = server::handshake(io).await.unwrap();
+        assert_peek_header_block(&mut srv, 1).await;
+        join(barrier.wait(), async {
+            let (_, mut respond) = accept_while_header_block(&mut srv, 1).await;
+            assert_eq!(respond.stream_id().as_u32(), 1);
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+        })
+        .await;
+
+        assert_peek_header_block(&mut srv, 3).await;
+        join(barrier.wait(), async {
+            let (_, mut respond) = accept_while_header_block(&mut srv, 3).await;
+            assert_eq!(respond.stream_id().as_u32(), 3);
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+        })
+        .await;
+        assert!(srv.next().await.is_none());
+    };
+    join(client, srv).await;
+}
+
+async fn accept_while_header_block(
+    srv: &mut server::Connection<mock::Mock, Bytes>,
+    stream_id: u32,
+) -> (Request<RecvStream>, server::SendResponse<Bytes>) {
+    use std::task::Poll;
+    poll_fn(|cx| match srv.poll_accept(cx) {
+        Poll::Ready(None) => {
+            panic!("unexpected server close")
+        }
+        Poll::Ready(Some(Ok((req, respond)))) => Poll::Ready((req, respond)),
+        Poll::Ready(Some(Err(error))) => {
+            panic!("unexpected server error: {:?}", error);
+        }
+        Poll::Pending => {
+            let header_block = srv.peek_recv_header_block().unwrap();
+            assert_eq!(header_block.as_u32(), stream_id);
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn assert_peek_header_block(srv: &mut server::Connection<mock::Mock, Bytes>, stream_id: u32) {
+    use std::task::Poll;
+    poll_fn(|cx| match srv.poll_accept(cx) {
+        Poll::Ready(None) => {
+            panic!("unexpected server close")
+        }
+        Poll::Ready(Some(Ok((req, _respond)))) => {
+            panic!("unexpected server request: {:?}", req);
+        }
+        Poll::Ready(Some(Err(error))) => {
+            panic!("unexpected server error: {:?}", error);
+        }
+        Poll::Pending if let Some(header_block) = srv.peek_recv_header_block() => {
+            assert_eq!(header_block.as_u32(), stream_id);
+            Poll::Ready(())
+        }
+        Poll::Pending => Poll::Pending,
+    })
+    .await;
+}
